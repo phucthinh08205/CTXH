@@ -5,9 +5,11 @@
 // 1. CONFIGURATION
 // =============================================
 
-const DATA_FILE_PATH = "res/formatted_data.json";
+const RESULT_PATH = "res/result.json";
+const LEGACY_DATA_PATH = "res/formatted_data.json";
 
-let database = [];
+let database = null;
+let databaseRequest = null;
 let currentMatchResults = [];
 let isAscendingOrder = true;
 let isLoading = false;
@@ -123,135 +125,181 @@ function setLoading(status) {
 // 6. LOAD JSON DATA
 // =============================================
 
+function readResultV2(data) {
+    if (data?.schema_version !== 2 ||
+        !Array.isArray(data.files) || !Array.isArray(data.students)) {
+        throw new Error("result.json phải có schema_version 2, files và students.");
+    }
+
+    const files = new Map();
+    for (const file of data.files) {
+        if (typeof file?.file_id !== "string" || !file.file_id || files.has(file.file_id)) {
+            throw new Error("result.json có file_id thiếu hoặc trùng.");
+        }
+        files.set(file.file_id, file);
+    }
+
+    return data.students.map(student => {
+        const file = files.get(student?.file_id);
+        if (!file) {
+            throw new Error("result.json có bản ghi sinh viên thiếu PDF tương ứng.");
+        }
+        return { ...student, file };
+    });
+}
+
+function readLegacyData(data) {
+    if (!Array.isArray(data) || data.some(item => !item || typeof item !== "object")) {
+        throw new Error("formatted_data.json phải là danh sách bản ghi.");
+    }
+    return data;
+}
+
 async function loadDatabase() {
+    const failures = [];
+    for (const [path, readData] of [
+        [RESULT_PATH, readResultV2],
+        [LEGACY_DATA_PATH, readLegacyData]
+    ]) {
+        try {
+            const response = await fetch(path, { cache: "no-store" });
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+            database = readData(await response.json());
+            return true;
+        } catch (error) {
+            failures.push({ path, error });
+        }
+    }
 
-    try {
+    console.error("Database Error:", failures);
+    showAlert(window.location.protocol === "file:"
+        ? "Không đọc được JSON trong thư mục res. Trình duyệt có thể đang chặn truy cập file cục bộ."
+        : `Không đọc được ${RESULT_PATH} hoặc ${LEGACY_DATA_PATH}. Kiểm tra hai file trong thư mục res.`);
+    return false;
+}
 
-        const response = await fetch(DATA_FILE_PATH, {
-            cache: "no-store"
+
+function ensureDatabaseLoaded() {
+    if (database !== null) return Promise.resolve(true);
+    if (!databaseRequest) {
+        databaseRequest = loadDatabase().finally(() => {
+            databaseRequest = null;
         });
-
-        if (!response.ok) {
-            throw new Error(`HTTP Error: ${response.status}`);
-        }
-
-        const data = await response.json();
-
-        if (!Array.isArray(data)) {
-            throw new Error(
-                "Dữ liệu JSON không đúng định dạng Array."
-            );
-        }
-
-        database = data;
-
-        console.log(
-            `Đã tải thành công ${database.length} bản ghi.`
-        );
-
-        return true;
-
-    } catch (error) {
-
-        console.error("Database Error:", error);
-
-        showAlert(
-            "Không thể tải dữ liệu. Vui lòng kiểm tra file " +
-            DATA_FILE_PATH + " hoặc kết nối máy chủ."
-        );
-
-        return false;
     }
+    return databaseRequest;
 }
 
 
 // =============================================
-// 7. DATE UTILITIES
-// Hỗ trợ DD/MM/YYYY
+// 7. NGÀY THỰC HIỆN
 // =============================================
 
-function parseSingleDate(dateStr) {
+function parseSingleDate(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const legacy = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (!iso && !legacy) return null;
 
-    if (!dateStr || typeof dateStr !== "string") {
+    const [year, month, day] = (iso ? iso.slice(1) : legacy.slice(1).reverse()).map(Number);
+    const date = new Date(0);
+    date.setUTCFullYear(year, month - 1, day);
+    if (year < 1 || date.getUTCFullYear() !== year ||
+        date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
         return null;
     }
 
-    const value = dateStr.trim();
-
-    const match = value.match(
-        /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/
-    );
-
-    if (!match) return null;
-
-    const day = Number(match[1]);
-    const month = Number(match[2]);
-    const year = Number(match[3]);
-
-    const date = new Date(year, month - 1, day);
-
-    // Kiểm tra ngày tháng hợp lệ
-    if (
-        date.getFullYear() !== year ||
-        date.getMonth() !== month - 1 ||
-        date.getDate() !== day
-    ) {
-        return null;
-    }
-
-    return date;
+    return {
+        year: String(year).padStart(4, "0"),
+        month: String(month).padStart(2, "0"),
+        day: String(day).padStart(2, "0"),
+        sortKey: year * 10000 + month * 100 + day
+    };
 }
 
+function formatBoundary(date, precision, partial) {
+    if (!date) {
+        if (!partial?.thang) return "";
+        const month = String(partial.thang).padStart(2, "0");
+        if (partial.ngay == null) return `Tháng ${month}`;
+        return `${String(partial.ngay).padStart(2, "0")}/${month}`;
+    }
+    if (precision === "year") return `Năm ${date.year}`;
+    if (precision === "month") return `Tháng ${date.month}/${date.year}`;
+    return `${date.day}/${date.month}/${date.year}`;
+}
 
-// =============================================
-// 8. PARSE SORT DATE
-// Ưu tiên ngay_bat_dau từ Python JSON
-// =============================================
+function getStructuredTime(file) {
+    const time = file.thoi_gian;
+    const dates = [];
+    const keys = [];
 
-function parseSortDate(item) {
+    for (const period of time?.khoang || []) {
+        const start = parseSingleDate(period.ngay_bat_dau);
+        const end = parseSingleDate(period.ngay_ket_thuc);
+        const startPrecision = period.do_chinh_xac_bat_dau;
+        const endPrecision = period.do_chinh_xac_ket_thuc;
+        const startText = formatBoundary(start, startPrecision, period.bat_dau_mot_phan);
+        const endText = formatBoundary(end, endPrecision, period.ket_thuc_mot_phan);
 
-    if (!item) {
-        return new Date(0);
+        if (startText && endText && startText !== endText) {
+            dates.push(`${startText} – ${endText}`);
+        } else if (startText || endText) {
+            dates.push(startText || endText);
+        }
+        if (start && end) {
+            keys.push(`${start.sortKey}/${end.sortKey}/${startPrecision}/${endPrecision}`);
+        }
     }
 
-    // Ưu tiên ngày bắt đầu đã được Python phân tích
-    const startDate = parseSingleDate(item.ngay_bat_dau);
-
-    if (startDate) {
-        return startDate;
+    const sourceLabels = { pdf: "Nội dung PDF", filename: "Tên PDF" };
+    const source = sourceLabels[file.nguon_ngay_thuc_hien];
+    const details = [];
+    if (time?.nguon_khac_nhau) {
+        details.push("Hai nguồn cho thời gian khác nhau.");
+        for (const [key, label] of Object.entries(sourceLabels)) {
+            const raw = time.nguon_du_lieu?.[key]?.thoi_gian_goc;
+            if (raw) details.push(`${label}: ${raw}`);
+        }
+        if (source) details.push(`Đang hiển thị theo ${source.toLowerCase()}.`);
+    } else if (time?.van_ban_goc) {
+        details.push(source ? `${source}: ${time.van_ban_goc}` : time.van_ban_goc);
     }
 
-    // Nếu không có ngay_bat_dau thì thử đọc ngay_thuc_hien
-    const displayDate = String(
-        item.ngay_thuc_hien || ""
-    ).trim();
+    return {
+        dates: dates.length ? dates : [time?.hien_thi || "Chưa xác định"],
+        sortKey: parseSingleDate(time?.ngay_bat_dau)?.sortKey ?? null,
+        keys,
+        note: [
+            time?.trang_thai === "partial" ? "Thiếu năm" : "",
+            time?.nguon_khac_nhau ? "Ngày cần đối chiếu" : ""
+        ].filter(Boolean).join(" · "),
+        details: details.join("\n")
+    };
+}
 
-    // Ngày đơn
-    const singleDate = parseSingleDate(displayDate);
-
-    if (singleDate) {
-        return singleDate;
+function getLegacyTime(item) {
+    const text = String(item.ngay_thuc_hien || "").trim();
+    const display = !text || /^(?:CTXH|N\/A)/i.test(text) ? "Chưa xác định" : text;
+    const periods = display.split(/\s*,\s*/).map(part => {
+        const [first, last = first] = part.split(/\s+[-–—]\s+/);
+        return [parseSingleDate(first), parseSingleDate(last)];
+    });
+    const complete = periods.filter(([start, end]) => start && end);
+    let sortKey = parseSingleDate(item.ngay_bat_dau)?.sortKey ?? null;
+    if (sortKey === null && complete.length === periods.length && complete.length) {
+        sortKey = Math.min(...complete.map(([start]) => start.sortKey));
     }
 
-    // Khoảng ngày: 01/09/2023 - 30/09/2023
-    const rangeMatch = displayDate.match(
-        /^(\d{1,2}\/\d{1,2}\/\d{4})\s*-\s*(\d{1,2}\/\d{1,2}\/\d{4})$/
-    );
-
-    if (rangeMatch) {
-        return parseSingleDate(rangeMatch[1]) || new Date(0);
-    }
-
-    // Nhiều ngày: 14/04/2024, 21/04/2024
-    const multipleMatch = displayDate.match(
-        /^(\d{1,2}\/\d{1,2}\/\d{4}),/
-    );
-
-    if (multipleMatch) {
-        return parseSingleDate(multipleMatch[1]) || new Date(0);
-    }
-
-    return new Date(0);
+    const precision = item.do_chinh_xac || "day";
+    return {
+        dates: [display],
+        sortKey,
+        keys: complete.map(([start, end]) => `${start.sortKey}/${end.sortKey}/${precision}/${precision}`),
+        note: "",
+        details: item.thoi_gian_goc || ""
+    };
 }
 
 
@@ -313,13 +361,7 @@ async function processData() {
 
     try {
 
-        // Tải dữ liệu nếu chưa có
-        if (database.length === 0) {
-
-            const loaded = await loadDatabase();
-
-            if (!loaded) return;
-        }
+        if (!await ensureDatabaseLoaded()) return;
 
         // Lọc dữ liệu
         const filteredData = database.filter(item => {
@@ -375,59 +417,18 @@ async function processData() {
 
         // Chuẩn hóa dữ liệu
         currentMatchResults = filteredData.map(item => {
-
-            const dateStr = String(
-                item.ngay_thuc_hien || "Chưa xác định"
-            ).trim();
-
-            const rawDays = Number(
-                item.so_ngay_cong
-            );
+            const file = item.file;
+            const rawDays = item.so_ngay_cong == null || item.so_ngay_cong === ""
+                ? null : Number(item.so_ngay_cong);
 
             return {
-
                 mssv: item.mssv || "N/A",
-
                 name: item.ho_ten || "Chưa rõ họ tên",
-
                 studentClass: item.ma_lop || "N/A",
-
-                activity:
-                    item.ten_hoat_dong ||
-                    "Tham gia hoạt động CTXH",
-
-                // Ngày hiển thị
-                date: dateStr,
-
-                // Ngày dùng để sắp xếp
-                sortDate: parseSortDate(item),
-
-                // Ngày bắt đầu và kết thúc
-                startDate: item.ngay_bat_dau || null,
-                endDate: item.ngay_ket_thuc || null,
-
-                // Thông tin loại thời gian
-                dateType: item.loai_thoi_gian || null,
-
-                datePrecision: item.do_chinh_xac || null,
-
-                rawTime: item.thoi_gian_goc || null,
-
-                // Số ngày công
-                days: Number.isFinite(rawDays)
-                    ? rawDays
-                    : 0,
-
-                // Nguồn dữ liệu
-                activitySource:
-                    item.nguon_ten_hoat_dong || "unknown",
-
-                dateSource:
-                    item.nguon_ngay_thuc_hien || "unknown",
-
-                // File PDF gốc
-                sourceFile:
-                    item.ten_file_nguon || null
+                activity: (file || item).ten_hoat_dong || "Tham gia hoạt động CTXH",
+                time: file ? getStructuredTime(file) : getLegacyTime(item),
+                days: Number.isFinite(rawDays) ? rawDays : null,
+                sourceFile: file ? file.ten_file : item.ten_file_nguon
             };
         });
 
@@ -470,10 +471,12 @@ async function processData() {
 function sortResults() {
 
     currentMatchResults.sort((a, b) => {
-
-        return isAscendingOrder
-            ? a.sortDate - b.sortDate
-            : b.sortDate - a.sortDate;
+        const first = a.time.sortKey;
+        const second = b.time.sortKey;
+        if (first === second) return 0;
+        if (first === null) return 1;
+        if (second === null) return -1;
+        return isAscendingOrder ? first - second : second - first;
     });
 }
 
@@ -518,22 +521,12 @@ function renderStatistics() {
 
     // Tổng ngày công
     const sumDays = currentMatchResults.reduce(
-        (sum, item) => sum + item.days,
+        (sum, item) => sum + (item.days ?? 0),
         0
     );
 
-    // Đếm ngày hoặc khoảng thời gian khác nhau
     const uniqueDates = new Set(
-        currentMatchResults
-            .filter(item => {
-                return (
-                    item.date &&
-                    item.date !== "Chưa xác định" &&
-                    item.date !== "N/A" &&
-                    !item.date.toUpperCase().startsWith("CTXH")
-                );
-            })
-            .map(item => item.date)
+        currentMatchResults.flatMap(item => item.time.keys)
     );
 
     elements.totalDays.textContent =
@@ -564,19 +557,15 @@ function renderTableData() {
 
         const row = document.createElement("tr");
 
-        // Xử lý ngày không xác định
-        const isCTXH = item.date
-            .trim()
-            .toUpperCase()
-            .startsWith("CTXH");
-
-        const displayDate = isCTXH
-            ? "Không có"
-            : item.date;
-
-        const days = Number.isFinite(item.days)
-            ? item.days.toLocaleString("vi-VN")
-            : "0";
+        const dates = item.time.dates
+            .map(date => `<span class="date-period">${esc(date)}</span>`)
+            .join("");
+        const note = item.time.note
+            ? `<small class="date-note">${esc(item.time.note)}</small>`
+            : "";
+        const days = item.days === null
+            ? "—"
+            : `+${item.days.toLocaleString("vi-VN")}`;
 
         // Tạo nội dung bảng
         row.innerHTML = `
@@ -600,12 +589,12 @@ function renderTableData() {
             </td>
 
             <td class="date-value"
-                title="${esc(item.rawTime || "")}">
-                ${esc(displayDate)}
+                title="${esc(item.time.details)}">
+                ${dates}${note}
             </td>
 
             <td class="days-value">
-                +${days}
+                ${days}
             </td>
         `;
 
@@ -738,3 +727,4 @@ if (elements.sortDateBtn) {
 // =============================================
 
 updateSortButtonLabel();
+void ensureDatabaseLoaded();

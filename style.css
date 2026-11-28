@@ -984,8 +984,18 @@ a:focus-visible {
     font-weight: 500;
 }
 
-.activity-table td:nth-child(6) {
+.date-period,
+.date-note {
+    display: block;
+}
+
+.date-period {
     white-space: nowrap;
+}
+
+.date-note {
+    color: var(--text-secondary);
+    margin-top: 4px;
 }
 
 .activity-table td:nth-child(7) {
